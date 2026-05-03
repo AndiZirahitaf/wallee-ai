@@ -6,18 +6,14 @@ from google import genai
 from dotenv import load_dotenv
 
 from ocr.extractor import extract_text
-from ai.prompts import (
-    GEMINI_CLASSIFY_PROMPT,
-    GEMINI_STRUK_FISIK_PROMPT,
-    GEMINI_STRUK_DIGITAL_PROMPT,
-    GEMINI_BUKTI_BANKING_PROMPT,
-)
+from ai.prompts import GEMINI_STRUK_PROMPT
+from ai.categorizer import predict_items
 
 load_dotenv()
 
 
 # ─────────────────────────────────────────────
-# HELPER: load gambar
+# HELPER
 # ─────────────────────────────────────────────
 
 def _load_pil(image_input) -> Image.Image:
@@ -29,49 +25,12 @@ def _load_pil(image_input) -> Image.Image:
         raise TypeError("image_input harus path string atau PIL Image")
 
 
-def _gemini_client():
-    return genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
-
 # ─────────────────────────────────────────────
-# STEP 1: IMAGE CLASSIFIER
-# ─────────────────────────────────────────────
-
-def _classify_image(image_input) -> str:
-    """
-    Deteksi jenis gambar sebelum parsing.
-
-    Return:
-        'struk_fisik'   → struk cetak toko/restoran
-        'struk_digital' → struk kasir digital/tablet POS
-        'bukti_banking' → bukti transaksi mobile banking
-        'unknown'       → tidak dikenali
-    """
-    client = _gemini_client()
-    pil_img = _load_pil(image_input)
-
-    response = client.models.generate_content(
-        model="gemini-2.0-flash",
-        contents=[GEMINI_CLASSIFY_PROMPT, pil_img]
-    )
-
-    result = response.text.strip().lower()
-    valid = ["struk_fisik", "struk_digital", "bukti_banking", "unknown"]
-
-    if result not in valid:
-        print(f"[classifier] Hasil tidak dikenali: '{result}', fallback ke unknown")
-        return "unknown"
-
-    return result
-
-
-# ─────────────────────────────────────────────
-# STEP 2A: REGEX PARSER (untuk struk fisik)
+# REGEX PARSER (Plan A — Tesseract)
 # ─────────────────────────────────────────────
 
 def _parse_with_regex(raw_text: str) -> dict:
     lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
-
     return {
         "merchant": _extract_merchant(lines),
         "date": _extract_date(raw_text),
@@ -82,6 +41,9 @@ def _parse_with_regex(raw_text: str) -> dict:
         "discount": _extract_discount(raw_text),
         "total": _extract_total(raw_text),
         "payment_method": _extract_payment(raw_text),
+        "bank_pengirim": None,
+        "no_referensi": None,
+        "keterangan": None,
         "source": "tesseract"
     }
 
@@ -119,7 +81,7 @@ def _extract_items(lines: list) -> list:
         'tunai', 'cash', 'kembalian', 'change', 'ppn', 'service',
         'thank', 'meja', 'tanggal', 'table', 'harga jual', 'kembali',
         'anda hemat', 'member', 'poin', 'npwp', 'alamat', 'telp',
-        'kasir', 'operator', 'void', 'vc ', 'dpp', 'ppn'
+        'kasir', 'operator', 'void', 'vc ', 'dpp'
     ]
 
     for line in lines:
@@ -134,7 +96,6 @@ def _extract_items(lines: list) -> list:
         raw_name = match.group(1).strip().lower()
         price_str = match.group(2).replace('.', '').replace(',', '')
 
-        # Ekstrak qty dari nama (2x, 1x, ix → 1x)
         qty = 1
         qty_match = re.match(r'^([il1-9]\d*)\s*x\s+', raw_name, re.IGNORECASE)
         if qty_match:
@@ -145,7 +106,6 @@ def _extract_items(lines: list) -> list:
                 qty = 1
             raw_name = raw_name[qty_match.end():]
 
-        # Filter nama yang terlalu pendek atau noise
         clean_name = raw_name.strip()
         if len(clean_name) < 3:
             continue
@@ -181,7 +141,6 @@ def _extract_subtotal(text: str) -> int | None:
 
 
 def _extract_tax(text: str) -> int | None:
-    # Cari nominal (Tax 11% 312,950)
     match = re.search(
         r'(?:pajak|ppn|tax|pb1)[^0-9]*\d+%[^0-9]*(\d[\d.,]+)',
         text, re.IGNORECASE
@@ -193,7 +152,6 @@ def _extract_tax(text: str) -> int | None:
         except ValueError:
             pass
 
-    # Fallback nominal langsung
     match = re.search(
         r'(?:pajak|ppn|tax|pb1)\s*[:\s]*(?:rp\.?\s*)?(\d[\d.,]+)',
         text, re.IGNORECASE
@@ -249,6 +207,8 @@ def _extract_payment(text: str) -> str | None:
         return 'kredit'
     if any(w in text_lower for w in ['tunai', 'cash']):
         return 'cash'
+    if 'transfer' in text_lower:
+        return 'transfer'
     return None
 
 
@@ -259,20 +219,16 @@ def _validate_regex_result(result: dict) -> bool:
 
 
 # ─────────────────────────────────────────────
-# STEP 2B: GEMINI PARSER (universal)
+# GEMINI PARSER (Plan B — fallback)
 # ─────────────────────────────────────────────
 
-def _parse_with_gemini(image_input, prompt: str) -> dict:
-    """
-    Generic Gemini parser.
-    Masing-masing tipe gambar pakai prompt yang berbeda.
-    """
-    client = _gemini_client()
+def _parse_with_gemini(image_input) -> dict:
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
     pil_img = _load_pil(image_input)
 
     response = client.models.generate_content(
-        model="gemini-2.0-flash",
-        contents=[prompt, pil_img]
+        model="gemini-2.0-flash-lite",
+        contents=[GEMINI_STRUK_PROMPT, pil_img]
     )
 
     raw_json = response.text.strip()
@@ -290,72 +246,33 @@ def _parse_with_gemini(image_input, prompt: str) -> dict:
 
 def parse_struk(image_input) -> dict:
     """
-    Pipeline utama dengan image classification + routing.
+    Pipeline utama: Tesseract dulu, fallback Gemini kalau gagal.
 
     Alur:
-    1. Classify jenis gambar via Gemini
-    2. struk_fisik   → Tesseract + regex dulu, fallback Gemini
-    3. struk_digital → langsung Gemini (layout app lebih kompleks)
-    4. bukti_banking → langsung Gemini (struktur banking berbeda)
-    5. unknown       → return error informatif ke user
+    1. OCR via Tesseract (sudah include preprocessing OpenCV)
+    2. Kalau reliable → parse pakai regex
+    3. Kalau regex hasilnya lengkap → return
+    4. Kalau tidak reliable atau regex kurang → fallback Gemini
     """
 
-    # ── Step 1: Classify ──
-    image_type = _classify_image(image_input)
-    print(f"[parser] Jenis gambar: {image_type}")
+    # Step 1: Tesseract OCR
+    ocr_result = extract_text(image_input)
 
-    # ── Step 2: Route ──
+    # Step 2 & 3: Coba regex kalau OCR reliable
+    if ocr_result["is_reliable"]:
+        regex_result = _parse_with_regex(ocr_result["raw_text"])
+        if _validate_regex_result(regex_result):
+            return {
+                "status": "success",
+                "ocr_confidence": ocr_result["confidence"],
+                "data": regex_result
+            }
 
-    if image_type == "struk_fisik":
-        ocr_result = extract_text(image_input)
-
-        if ocr_result["is_reliable"]:
-            regex_result = _parse_with_regex(ocr_result["raw_text"])
-            if _validate_regex_result(regex_result):
-                return {
-                    "status": "success",
-                    "image_type": image_type,
-                    "ocr_confidence": ocr_result["confidence"],
-                    "data": regex_result
-                }
-
-        # Fallback Gemini
-        print(f"[parser] Tesseract kurang reliable (confidence: {ocr_result['confidence']}), pakai Gemini...")
-        gemini_result = _parse_with_gemini(image_input, GEMINI_STRUK_FISIK_PROMPT)
-        return {
-            "status": "success",
-            "image_type": image_type,
-            "ocr_confidence": ocr_result["confidence"],
-            "data": gemini_result
-        }
-
-    elif image_type == "struk_digital":
-        # Layout kasir digital terlalu bervariasi untuk regex
-        # Langsung Gemini lebih reliable
-        gemini_result = _parse_with_gemini(image_input, GEMINI_STRUK_DIGITAL_PROMPT)
-        return {
-            "status": "success",
-            "image_type": image_type,
-            "ocr_confidence": None,
-            "data": gemini_result
-        }
-
-    elif image_type == "bukti_banking":
-        # Bukti banking punya field khusus (bank_pengirim, no_referensi, dll)
-        # Langsung Gemini karena format tiap bank berbeda-beda
-        gemini_result = _parse_with_gemini(image_input, GEMINI_BUKTI_BANKING_PROMPT)
-        return {
-            "status": "success",
-            "image_type": image_type,
-            "ocr_confidence": None,
-            "data": gemini_result
-        }
-
-    else:
-        # Unknown — beri tahu user dengan pesan yang jelas
-        return {
-            "status": "error",
-            "image_type": "unknown",
-            "ocr_confidence": None,
-            "message": "Gambar tidak dikenali sebagai struk atau bukti transaksi. Pastikan gambar jelas dan merupakan struk belanja atau bukti pembayaran."
-        }
+    # Step 4: Fallback Gemini
+    print(f"[parser] Tesseract kurang reliable (confidence: {ocr_result['confidence']}), pakai Gemini...")
+    gemini_result = _parse_with_gemini(image_input)
+    return {
+        "status": "success",
+        "ocr_confidence": ocr_result["confidence"],
+        "data": gemini_result
+    }

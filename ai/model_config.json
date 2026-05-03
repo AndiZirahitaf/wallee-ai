@@ -1,0 +1,14 @@
+{
+  "vocab_size": 1000,
+  "max_len": 20,
+  "num_classes": 7,
+  "categories": [
+    "emi",
+    "entertainment",
+    "food",
+    "investment",
+    "shopping",
+    "travel",
+    "utilities"
+  ]
+}
