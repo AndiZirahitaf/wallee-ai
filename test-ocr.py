@@ -1,8 +1,6 @@
 import json
-
 import pytesseract
 from PIL import Image
-import re
 
 # =========================
 # CONFIG (WINDOWS ONLY)
